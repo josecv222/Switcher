@@ -1,6 +1,6 @@
 [package]
 name = "switcher"
-version = "0.1.0"
+version = "0.2.0"
 description = "Limpia tus carpetas de fotos deslizando, estilo Tinder"
 edition = "2021"
 

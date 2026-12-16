@@ -129,6 +129,75 @@ async fn restore_file(path: String) -> Result<(), String> {
     }
 }
 
+/// Pregunta la carpeta de destino para las fotos que se mandan con ↑.
+#[tauri::command]
+async fn pick_destination(app: tauri::AppHandle) -> Option<String> {
+    app.dialog()
+        .file()
+        .set_title("¿A qué carpeta muevo las fotos? (↑)")
+        .blocking_pick_folder()
+        .and_then(|p| p.into_path().ok())
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
+/// Nombre libre en `dir`: "foto.jpg", "foto (1).jpg", "foto (2).jpg"...
+fn free_name(dir: &Path, file_name: &std::ffi::OsStr) -> PathBuf {
+    let first = dir.join(file_name);
+    if !first.exists() {
+        return first;
+    }
+    let p = Path::new(file_name);
+    let stem = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let ext = p.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+    (1..)
+        .map(|n| dir.join(format!("{stem} ({n}){ext}")))
+        .find(|c| !c.exists())
+        .unwrap()
+}
+
+/// Mueve un archivo; si origen y destino están en discos distintos, copia y luego borra.
+fn move_path(from: &Path, to: &Path) -> Result<(), String> {
+    match std::fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            std::fs::copy(from, to).map_err(|e| format!("No se pudo copiar: {e}"))?;
+            if let Err(e) = std::fs::remove_file(from) {
+                let _ = std::fs::remove_file(to); // no dejar duplicados
+                return Err(format!("No se pudo quitar el original: {e}"));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Mueve la foto a la carpeta destino y devuelve su nueva ruta.
+#[tauri::command]
+async fn move_file(path: String, dest_dir: String) -> Result<String, String> {
+    let from = PathBuf::from(&path);
+    let dir = PathBuf::from(&dest_dir);
+    if !dir.is_dir() {
+        return Err("La carpeta de destino ya no existe".into());
+    }
+    if from.parent() == Some(dir.as_path()) {
+        return Err("La foto ya está en la carpeta de destino".into());
+    }
+    let name = from.file_name().ok_or("Ruta inválida")?;
+    let to = free_name(&dir, name);
+    decode::forget(&path);
+    move_path(&from, &to)?;
+    Ok(to.to_string_lossy().into_owned())
+}
+
+/// Deshacer un movimiento: devuelve la foto a su ruta original.
+#[tauri::command]
+async fn unmove_file(from: String, to: String) -> Result<(), String> {
+    let (from, to) = (PathBuf::from(from), PathBuf::from(to));
+    if to.exists() {
+        return Err("Ya existe otro archivo con ese nombre en la carpeta original".into());
+    }
+    move_path(&from, &to)
+}
+
 /// Carpeta pasada por línea de comandos (p. ej. "Abrir con Switcher").
 #[tauri::command]
 fn initial_folder() -> Option<String> {
@@ -259,6 +328,9 @@ pub fn run() {
             trash_file,
             restore_file,
             reveal_file,
+            pick_destination,
+            move_file,
+            unmove_file,
             initial_folder
         ])
         .run(tauri::generate_context!())

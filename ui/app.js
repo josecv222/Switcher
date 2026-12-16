@@ -11,16 +11,18 @@ const S = {
   root: "",
   items: [],
   i: 0,
-  history: [], // { idx, action: 'keep'|'del', size }
+  history: [], // { idx, action: 'keep'|'del'|'move', size, newPath? }
   kept: 0,
   deleted: 0,
+  moved: 0,
+  dest: "", // carpeta destino de ↑ para la carpeta actual (solo en memoria)
   freed: 0,
   busy: false,
 };
 
 const $ = (id) => document.getElementById(id);
 const stack = $("stack");
-const keepBtn = $("keepBtn"), delBtn = $("delBtn");
+const keepBtn = $("keepBtn"), delBtn = $("delBtn"), moveBtn = $("moveBtn"), destBtn = $("destBtn");
 const ambA = $("ambA"), ambB = $("ambB");
 let ambFlip = false;
 let ambUrl = "";
@@ -126,7 +128,9 @@ async function openFolder(path) {
       toast("No encontré imágenes en esa carpeta", "err");
       return;
     }
-    Object.assign(S, { root: res.root, items: res.items, i: 0, history: [], kept: 0, deleted: 0, freed: 0, busy: false });
+    // nueva carpeta = nueva sesión: el destino de ↑ se vuelve a preguntar
+    Object.assign(S, { root: res.root, items: res.items, i: 0, history: [], kept: 0, deleted: 0, moved: 0, freed: 0, busy: false, dest: "" });
+    renderDest();
     pushRecent(res.root, res.items.length);
     renderRecents();
     $("folderName").textContent = baseName(res.root);
@@ -181,14 +185,18 @@ function makeCard(idx) {
     </div>
     <div class="card-tint tint-del"></div>
     <div class="card-tint tint-keep"></div>
+    <div class="card-tint tint-move"></div>
     <div class="stamp stamp-keep">CONSERVAR</div>
     <div class="stamp stamp-del">ELIMINAR</div>
+    <div class="stamp stamp-move">MOVER</div>
     <div class="card-dim"></div>`;
 
   c._tk = c.querySelector(".tint-keep");
   c._td = c.querySelector(".tint-del");
   c._sk = c.querySelector(".stamp-keep");
   c._sd = c.querySelector(".stamp-del");
+  c._tm = c.querySelector(".tint-move");
+  c._sm = c.querySelector(".stamp-move");
 
   const img = c.querySelector(".card-img");
   img.onload = () => {
@@ -261,31 +269,40 @@ function syncStack(instantIdx = -1) {
 const topCard = () => stack.querySelector('.card[data-depth="0"]');
 
 /* ===================== Indicadores de arrastre ===================== */
-let lastHot = 0; // -1 del, 0 nada, 1 keep
-function paintIndicators(card, dx) {
+let lastHot = ""; // "del" | "keep" | "move" | ""
+function paintIndicators(card, dx, dy) {
   const lim = stack.offsetWidth * 0.3;
-  const keep = clamp(dx / lim);
-  const del = clamp(-dx / lim);
+  const limUp = stack.offsetHeight * 0.22;
+  // hacia arriba manda cuando el gesto es más vertical que horizontal
+  const upward = -dy > Math.abs(dx) ? clamp(-dy / limUp) : 0;
+  const side = 1 - upward;
+  const keep = clamp(dx / lim) * side;
+  const del = clamp(-dx / lim) * side;
   card._tk.style.opacity = keep * 0.9;
   card._td.style.opacity = del * 0.9;
+  card._tm.style.opacity = upward * 0.9;
   card._sk.style.opacity = keep;
   card._sk.style.setProperty("--s", keep);
   card._sd.style.opacity = del;
   card._sd.style.setProperty("--s", del);
-  stack.style.setProperty("--p", Math.max(keep, del).toFixed(3));
+  card._sm.style.opacity = upward;
+  card._sm.style.setProperty("--s", upward);
+  stack.style.setProperty("--p", Math.max(keep, del, upward).toFixed(3));
   keepBtn.style.setProperty("--kp", keep.toFixed(3));
   delBtn.style.setProperty("--dl", del.toFixed(3));
-  const hot = keep >= 1 ? 1 : del >= 1 ? -1 : 0;
+  moveBtn.style.setProperty("--mv", upward.toFixed(3));
+  const hot = upward >= 1 ? "move" : keep >= 1 ? "keep" : del >= 1 ? "del" : "";
   if (hot !== lastHot) {
     lastHot = hot;
-    keepBtn.classList.toggle("hot", hot === 1);
-    delBtn.classList.toggle("hot", hot === -1);
+    keepBtn.classList.toggle("hot", hot === "keep");
+    delBtn.classList.toggle("hot", hot === "del");
+    moveBtn.classList.toggle("hot", hot === "move");
   }
 }
 
 function resetIndicators(card) {
   if (card) {
-    for (const el of [card._tk, card._td, card._sk, card._sd]) {
+    for (const el of [card._tk, card._td, card._tm, card._sk, card._sd, card._sm]) {
       el.style.opacity = 0;
       el.style.setProperty("--s", 0);
     }
@@ -293,9 +310,9 @@ function resetIndicators(card) {
   stack.style.setProperty("--p", 0);
   keepBtn.style.setProperty("--kp", 0);
   delBtn.style.setProperty("--dl", 0);
-  keepBtn.classList.remove("hot");
-  delBtn.classList.remove("hot");
-  lastHot = 0;
+  moveBtn.style.setProperty("--mv", 0);
+  for (const b of [keepBtn, delBtn, moveBtn]) b.classList.remove("hot");
+  lastHot = "";
 }
 
 /* ===================== Gestos ===================== */
@@ -309,9 +326,9 @@ function bindDrag(card) {
     const sx = e.clientX, sy = e.clientY;
     const rect = card.getBoundingClientRect();
     const grabBottom = e.clientY - rect.top > rect.height / 2;
-    const w = stack.offsetWidth;
+    const w = stack.offsetWidth, h = stack.offsetHeight;
     let dx = 0, dy = 0, rot = 0, raf = 0;
-    const samples = [{ x: sx, t: e.timeStamp }];
+    const samples = [{ x: sx, y: sy, t: e.timeStamp }];
 
     card.classList.add("dragging");
     stack.classList.add("dragging");
@@ -320,15 +337,19 @@ function bindDrag(card) {
     // un solo repintado por frame aunque el ratón envíe 1000 eventos/s
     const frame = () => {
       raf = 0;
-      rot = (dx / w) * 18 * (grabBottom ? -0.55 : 1);
-      card.style.transform = `translate3d(${dx}px, ${dy}px, 0) rotate(${rot}deg)`;
-      paintIndicators(card, dx);
+      // al subir, la carta gira menos: se siente como "levantarla"
+      const upness = -dy > Math.abs(dx) ? clamp(-dy / (h * 0.22)) : 0;
+      rot = (dx / w) * 18 * (grabBottom ? -0.55 : 1) * (1 - upness * 0.6);
+      const sc = 1 - upness * 0.04;
+      card.style.transform = `translate3d(${dx}px, ${dy}px, 0) rotate(${rot}deg) scale(${sc})`;
+      paintIndicators(card, dx, dy);
     };
 
     const move = (ev) => {
       dx = ev.clientX - sx;
-      dy = (ev.clientY - sy) * 0.55;
-      samples.push({ x: ev.clientX, t: ev.timeStamp });
+      const rawY = ev.clientY - sy;
+      dy = rawY < 0 ? rawY * 0.9 : rawY * 0.45; // hacia arriba responde casi 1:1
+      samples.push({ x: ev.clientX, y: ev.clientY, t: ev.timeStamp });
       if (samples.length > 6) samples.shift();
       if (!raf) raf = requestAnimationFrame(frame);
     };
@@ -343,11 +364,15 @@ function bindDrag(card) {
       document.body.classList.remove("body-dragging");
 
       const a = samples[0], b = samples[samples.length - 1];
-      const vx = b.t > a.t ? (b.x - a.x) / (b.t - a.t) : 0; // px/ms
-      const from = { dx, dy, rot, vx };
+      const dt = b.t - a.t;
+      const vx = dt > 0 ? (b.x - a.x) / dt : 0; // px/ms
+      const vy = dt > 0 ? (b.y - a.y) / dt : 0;
+      const from = { dx, dy, rot, vx, vy };
+      const vertical = -dy > Math.abs(dx);
 
-      if (dx > w * 0.3 || (vx > 0.5 && dx > 30)) decide("keep", from);
-      else if (dx < -w * 0.3 || (vx < -0.5 && dx < -30)) decide("del", from);
+      if (vertical && (-dy > h * 0.22 || (vy < -0.5 && -dy > 30))) decide("move", from);
+      else if (!vertical && (dx > w * 0.3 || (vx > 0.5 && dx > 30))) decide("keep", from);
+      else if (!vertical && (dx < -w * 0.3 || (vx < -0.5 && dx < -30))) decide("del", from);
       else {
         card.style.transform = ""; // vuelve con resorte (transición CSS)
         resetIndicators(card);
@@ -362,18 +387,22 @@ function bindDrag(card) {
 
 /* ===================== Decidir ===================== */
 function flyOut(card, action, from) {
-  const dir = action === "keep" ? 1 : -1;
   card.classList.add("flying");
   card.removeAttribute("data-depth");
 
   // sello y tinte al máximo mientras sale
-  (dir > 0 ? card._tk : card._td).style.opacity = 0.95;
-  const st = dir > 0 ? card._sk : card._sd;
+  const tint = { keep: card._tk, del: card._td, move: card._tm }[action];
+  const st = { keep: card._sk, del: card._sd, move: card._sm }[action];
+  tint.style.opacity = 0.95;
   st.style.opacity = 1;
   st.style.setProperty("--s", 1);
 
-  const fromBtn = from.dx === 0;
-  const startT = `translate3d(${from.dx}px, ${from.dy}px, 0) rotate(${from.rot}deg)`;
+  const fromBtn = from.dx === 0 && from.dy === 0;
+  const startT = `translate3d(${from.dx}px, ${from.dy}px, 0) rotate(${from.rot}deg)${action === "move" && !fromBtn ? " scale(0.96)" : ""}`;
+
+  if (action === "move") return flyUp(card, from, fromBtn, startT);
+
+  const dir = action === "keep" ? 1 : -1;
   const endX = dir * (window.innerWidth * 0.5 + card.offsetWidth * 1.1);
   const endY = from.dy * 1.5 + (action === "del" ? 70 : -40);
   const endRot = dir * 30 + from.rot * 0.25;
@@ -401,6 +430,67 @@ function flyOut(card, action, from) {
   if (action === "del") {
     const r = card.getBoundingClientRect();
     setTimeout(() => burst(r.left + r.width * 0.3, r.top + r.height * 0.45), fromBtn ? 140 : 30);
+  }
+}
+
+/** Mover: la carta se "agacha", sube disparada encogiéndose hacia la etiqueta de destino y la etiqueta la recibe. */
+function flyUp(card, from, fromBtn, startT) {
+  const cr = card.getBoundingClientRect();
+  const dr = destBtn.getBoundingClientRect();
+  // arco: primero sube recto y al final se curva hasta entrar en la etiqueta de destino
+  const home = stack.getBoundingClientRect(); // posición de la carta sin transformar
+  const tx = dr.left + dr.width / 2 - (home.left + home.width / 2);
+  const ty = dr.top + dr.height / 2 - (home.top + home.height / 2);
+  const speed = Math.min(Math.abs(from.vy || 0), 3);
+  const duration = fromBtn ? 640 : 520 - speed * 70;
+  const spin = (from.rot || 0) * 0.4 + (tx < 0 ? -6 : 6);
+
+  const frames = fromBtn
+    ? [
+        { transform: startT, offset: 0, easing: "cubic-bezier(.3,0,.3,1)" },
+        { transform: "translate3d(0, 18px, 0) scale(0.97)", offset: 0.18, easing: "cubic-bezier(.5,0,.2,1)" },
+        { transform: `translate3d(${tx * 0.18}px, ${ty * 0.55}px, 0) rotate(${spin * 0.4}deg) scale(0.55)`, offset: 0.62, easing: "cubic-bezier(.3,0,.5,1)" },
+        { transform: `translate3d(${tx}px, ${ty}px, 0) rotate(${spin}deg) scale(0.08)`, offset: 1 },
+      ]
+    : [
+        { transform: startT, easing: "cubic-bezier(.25,.6,.4,1)" },
+        { transform: `translate3d(${from.dx + (tx - from.dx) * 0.18}px, ${from.dy + (ty - from.dy) * 0.55}px, 0) rotate(${spin * 0.5}deg) scale(0.55)`, offset: 0.55, easing: "cubic-bezier(.3,0,.5,1)" },
+        { transform: `translate3d(${tx}px, ${ty}px, 0) rotate(${spin}deg) scale(0.08)` },
+      ];
+
+  const anim = card.animate(frames, { duration, fill: "forwards" });
+  card.animate([{ opacity: 1 }, { opacity: 1, offset: 0.7 }, { opacity: 0 }], { duration, fill: "forwards" });
+  anim.onfinish = () => card.remove();
+
+  // estela de chispas azules que sube con la carta
+  setTimeout(() => sparkUp(cr.left + cr.width / 2, cr.top + cr.height * 0.35), fromBtn ? 150 : 20);
+  // la etiqueta "recibe" la foto justo cuando llega
+  setTimeout(() => {
+    destBtn.classList.remove("bump");
+    void destBtn.offsetWidth;
+    destBtn.classList.add("bump");
+  }, duration - 90);
+}
+
+function sparkUp(x, y) {
+  const colors = ["#4da3ff", "#8b7bff", "#7fd0ff", "#b3a8ff"];
+  for (let k = 0; k < 14; k++) {
+    const p = document.createElement("div");
+    p.className = "burst";
+    const size = 3 + Math.random() * 6;
+    p.style.width = p.style.height = `${size}px`;
+    p.style.background = colors[k % colors.length];
+    document.body.appendChild(p);
+    const sx = x + (Math.random() - 0.5) * 220;
+    const tx = sx + (Math.random() - 0.5) * 60;
+    const ty = y - 140 - Math.random() * 220;
+    p.animate(
+      [
+        { transform: `translate3d(${sx}px, ${y}px, 0) scale(1)`, opacity: 0.95 },
+        { transform: `translate3d(${tx}px, ${ty}px, 0) scale(0)`, opacity: 0 },
+      ],
+      { duration: 550 + Math.random() * 350, easing: "cubic-bezier(.2,.7,.3,1)" }
+    ).onfinish = () => p.remove();
   }
 }
 
@@ -442,7 +532,48 @@ function bumpStat(id) {
   el.classList.add("bump");
 }
 
-function decide(action, from = { dx: 0, dy: 0, rot: 0, vx: 0 }) {
+/* ===================== Destino de ↑ (vale para esta carpeta mientras la app siga abierta) ===================== */
+function renderDest() {
+  destBtn.classList.toggle("set", !!S.dest);
+  $("destName").textContent = S.dest ? baseName(S.dest) : "Destino ↑";
+  destBtn.title = S.dest ? `↑ mueve las fotos a: ${S.dest}\n(clic para cambiar)` : "Elegir carpeta de destino para ↑";
+}
+
+async function chooseDest() {
+  if (S.busy) return false;
+  S.busy = true;
+  try {
+    const p = await invoke("pick_destination");
+    if (!p) return false;
+    if (p.replace(/[\\/]+$/, "").toLowerCase() === S.root.replace(/[\\/]+$/, "").toLowerCase()) {
+      toast("Elige una carpeta distinta a la que estás revisando", "err");
+      return false;
+    }
+    S.dest = p;
+    renderDest();
+    toast(`↑ moverá las fotos a ${baseName(p)}`);
+    return true;
+  } catch (e) {
+    toast(String(e), "err");
+    return false;
+  } finally {
+    S.busy = false;
+  }
+}
+
+async function moveUp(from) {
+  if (S.busy || S.i >= S.items.length) return;
+  if (!S.dest) {
+    const card = topCard();
+    if (card && from) { card.style.transform = ""; resetIndicators(card); }
+    if (!(await chooseDest())) return;
+    from = undefined; // tras el diálogo, la carta sale con la animación completa
+  }
+  decide("move", from);
+}
+
+function decide(action, from = { dx: 0, dy: 0, rot: 0, vx: 0, vy: 0 }) {
+  if (action === "move" && !S.dest) return moveUp(from.dx === 0 && from.dy === 0 ? undefined : from);
   if (S.busy || S.i >= S.items.length) return;
   const card = topCard();
   if (!card) return;
@@ -453,23 +584,37 @@ function decide(action, from = { dx: 0, dy: 0, rot: 0, vx: 0 }) {
   S.history.push(entry);
   S.i++;
 
-  if (from.dx === 0) pulseButton(action === "keep" ? keepBtn : delBtn);
+  if (from.dx === 0 && from.dy === 0) pulseButton({ keep: keepBtn, del: delBtn, move: moveBtn }[action]);
   flyOut(card, action, from);
   resetIndicators();
+
+  // si la operación falla, cuenta como conservada para no mentir en los números
+  const asKept = (msg) => {
+    S.kept++;
+    entry.action = "keep";
+    updateStats();
+    toast(msg, "err");
+  };
 
   if (action === "del") {
     S.deleted++;
     S.freed += item.size;
     bumpStat("delCount");
     invoke("trash_file", { path: item.path }).catch((err) => {
-      // si falló, cuenta como conservada para no mentir en los números
       S.deleted--;
       S.freed -= item.size;
-      S.kept++;
-      entry.action = "keep";
-      updateStats();
-      toast(`No se pudo eliminar ${item.name}: ${err}`, "err");
+      asKept(`No se pudo eliminar ${item.name}: ${err}`);
     });
+  } else if (action === "move") {
+    S.moved++;
+    bumpStat("moveCount");
+    entry.dest = S.dest;
+    invoke("move_file", { path: item.path, destDir: S.dest })
+      .then((newPath) => (entry.newPath = newPath))
+      .catch((err) => {
+        S.moved--;
+        asKept(`No se pudo mover ${item.name}: ${err}`);
+      });
   } else {
     S.kept++;
     bumpStat("keptCount");
@@ -477,29 +622,34 @@ function decide(action, from = { dx: 0, dy: 0, rot: 0, vx: 0 }) {
 
   syncStack();
   updateStats();
-  if (S.i >= S.items.length) setTimeout(showDone, 480);
+  if (S.i >= S.items.length) setTimeout(showDone, action === "move" ? 600 : 480);
 }
 
 /* ===================== Deshacer ===================== */
 async function undo() {
   if (S.busy || !S.history.length) return;
-  const h = S.history.pop();
+  const h = S.history[S.history.length - 1];
+  if (h.action === "move" && !h.newPath) return; // el movimiento aún no termina
+  S.history.pop();
   const item = S.items[h.idx];
   S.busy = true;
 
-  if (h.action === "del") {
-    try {
+  try {
+    if (h.action === "del") {
       await invoke("restore_file", { path: item.path });
       S.deleted--;
       S.freed -= h.size;
-    } catch (e) {
-      S.history.push(h);
-      S.busy = false;
-      toast(`No se pudo restaurar: ${e}`, "err");
-      return;
+    } else if (h.action === "move") {
+      await invoke("unmove_file", { from: h.newPath, to: item.path });
+      S.moved--;
+    } else {
+      S.kept--;
     }
-  } else {
-    S.kept--;
+  } catch (e) {
+    S.history.push(h);
+    S.busy = false;
+    toast(`No se pudo deshacer: ${e}`, "err");
+    return;
   }
 
   if (onScreen("done")) showScreen("review");
@@ -509,13 +659,23 @@ async function undo() {
   updateStats();
 
   const card = topCard();
-  const dir = h.action === "keep" ? 1 : -1;
   card.classList.add("dragging");
+  let startT;
+  if (h.action === "move") {
+    // vuelve bajando desde la etiqueta de destino
+    const cr = stack.getBoundingClientRect(), dr = destBtn.getBoundingClientRect();
+    const tx = dr.left + dr.width / 2 - (cr.left + cr.width / 2);
+    const ty = dr.top + dr.height / 2 - (cr.top + cr.height / 2);
+    startT = `translate3d(${tx}px, ${ty}px, 0) scale(0.1)`;
+  } else {
+    const dir = h.action === "keep" ? 1 : -1;
+    startT = `translate3d(${dir * (window.innerWidth * 0.5 + card.offsetWidth)}px, -50px, 0) rotate(${dir * 26}deg)`;
+  }
   const anim = card.animate(
     [
-      { transform: `translate3d(${dir * (window.innerWidth * 0.5 + card.offsetWidth)}px, -50px, 0) rotate(${dir * 26}deg)`, opacity: 0 },
+      { transform: startT, opacity: 0 },
       { opacity: 1, offset: 0.3 },
-      { transform: "translate3d(0,0,0) rotate(0deg)", opacity: 1 },
+      { transform: "translate3d(0,0,0) rotate(0deg) scale(1)", opacity: 1 },
     ],
     { duration: 620, easing: "cubic-bezier(.3,1.25,.5,1)" }
   );
@@ -524,12 +684,18 @@ async function undo() {
     S.busy = false;
   };
   pulseButton($("undoBtn"));
-  toast(h.action === "del" ? `↺ ${item.name} restaurada desde la Papelera` : `↺ Volviste a ${item.name}`);
+  const msg = {
+    del: `↺ ${item.name} restaurada desde la Papelera`,
+    move: `↺ ${item.name} devuelta a su carpeta`,
+    keep: `↺ Volviste a ${item.name}`,
+  }[h.action];
+  toast(msg);
 }
 
 /* ===================== Estadísticas y fin ===================== */
 function updateStats() {
   $("keptCount").textContent = S.kept;
+  $("moveCount").textContent = S.moved;
   $("delCount").textContent = S.deleted;
   $("freed").textContent = fmtBytes(S.freed);
   $("undoBtn").disabled = !S.history.length;
@@ -539,6 +705,7 @@ function updateStats() {
 function showDone() {
   if (S.i < S.items.length) return;
   $("doneKept").textContent = S.kept;
+  $("doneMoved").textContent = S.moved;
   $("doneDel").textContent = S.deleted;
   $("doneFreed").textContent = fmtBytes(S.freed);
   $("doneSub").textContent = `Revisaste ${S.items.length} ${S.items.length === 1 ? "imagen" : "imágenes"} en ${baseName(S.root)}.`;
@@ -560,6 +727,8 @@ $("doneUndo").onclick = undo;
 $("undoBtn").onclick = undo;
 delBtn.onclick = () => decide("del");
 keepBtn.onclick = () => decide("keep");
+moveBtn.onclick = () => moveUp();
+destBtn.onclick = () => chooseDest();
 $("revealBtn").onclick = () => {
   const it = S.items[S.i];
   if (it) invoke("reveal_file", { path: it.path });
@@ -573,6 +742,7 @@ document.addEventListener("keydown", (e) => {
   if (!onScreen("review")) return;
   if (e.key === "ArrowLeft") { e.preventDefault(); decide("del"); }
   else if (e.key === "ArrowRight") { e.preventDefault(); decide("keep"); }
+  else if (e.key === "ArrowUp") { e.preventDefault(); moveUp(); }
   else if (e.key === "Backspace") { e.preventDefault(); undo(); }
 });
 

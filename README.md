@@ -1,6 +1,6 @@
 # Switcher
 
-Limpia carpetas de fotos deslizando, estilo Tinder: **←** manda la foto a la Papelera de reciclaje, **→** la conserva.
+Limpia carpetas de fotos deslizando, estilo Tinder: **←** manda la foto a la Papelera de reciclaje, **→** la conserva y **↑** la mueve a otra carpeta.
 
 ## Stack
 - **Backend:** Rust + Tauri 2 (`src-tauri/`)
@@ -15,7 +15,10 @@ Limpia carpetas de fotos deslizando, estilo Tinder: **←** manda la foto a la P
 |---|---|---|
 | Eliminar (a la Papelera) | `←` | arrastrar a la izquierda / botón ✕ |
 | Conservar | `→` | arrastrar a la derecha / botón ♥ |
-| Deshacer (restaura desde la Papelera) | `Ctrl+Z` o `Backspace` | botón ↺ |
+| Mover a otra carpeta | `↑` | arrastrar hacia arriba / botón ↑ |
+| Deshacer (restaura desde la Papelera o devuelve la foto movida) | `Ctrl+Z` o `Backspace` | botón ↺ |
+
+La primera vez que usas **↑** pregunta la carpeta de destino; se recuerda mientras revisas esa carpeta y se vuelve a preguntar al abrir otra (clic en la etiqueta de destino, arriba, para cambiarla). Si ya existe un archivo con el mismo nombre, se guarda como `foto (1).jpg`.
 
 Mantener la flecha apretada **no** borra en ráfaga (se ignora la repetición de tecla).
 También puedes arrastrar una carpeta a la ventana o abrirla con `switcher.exe "C:\ruta\carpeta"`.
